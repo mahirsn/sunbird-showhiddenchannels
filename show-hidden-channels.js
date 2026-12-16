@@ -1,7 +1,7 @@
 // @description Shows channels you can't view in the channel list, marked with a lock
-// @version 1.3.0
+// @version 1.4.0
 // @author mahirsn
-// @permissions gateway discord messages
+// @permissions gateway
 // @restart true
 
 const VIEW = 1n << 10n;
@@ -19,6 +19,12 @@ const settings = phoenix.settings.define({
     description: "Puts a lock in front of the names of hidden channels",
     default: true,
   },
+  page: {
+    type: "switch",
+    title: "Lock screen",
+    description: "Opens a page with who can view a hidden channel when you open it",
+    default: true,
+  },
   categories: {
     type: "switch",
     title: "Hidden categories",
@@ -31,7 +37,6 @@ let me = null;
 const guilds = new Map();
 const hidden = new Map();
 const categories = new Map();
-const carded = new Set();
 
 const bits = (value) => {
   try {
@@ -46,8 +51,13 @@ const snowflake = (key) => String(BigInt(key));
 const ours = (o) => o.type === 1 && o.id === me && bits(o.allow) === VIEW && bits(o.deny) === BLOCKED;
 
 function remember(id, { roles, owner, member }) {
-  const guild = guilds.get(id) ?? { roles: new Map(), owner: null, member: null };
-  if (Array.isArray(roles)) for (const role of roles) guild.roles.set(role.id, bits(role.permissions));
+  const guild = guilds.get(id) ?? { roles: new Map(), names: new Map(), owner: null, member: null };
+  if (Array.isArray(roles)) {
+    for (const role of roles) {
+      guild.roles.set(role.id, bits(role.permissions));
+      if (role.name) guild.names.set(role.id, role.name);
+    }
+  }
   if (owner) guild.owner = owner;
   if (member) guild.member = member.roles ?? [];
   guilds.set(id, guild);
@@ -112,6 +122,7 @@ function reveal(guildId, guild, channel) {
     slowmode: channel.rate_limit_per_user ?? 0,
     last: channel.last_message_id ?? null,
     overwrites: overwrites.filter((o) => !ours(o)),
+    name: name ? LOCK + name : null,
   });
   if (name) channel.name = settings.lock ? LOCK + name : name;
   return JSON.stringify(channel) !== before;
@@ -134,77 +145,94 @@ function guild(data, member) {
 
 const TYPES = { 0: "Text", 2: "Voice", 4: "Category", 5: "Announcement", 13: "Stage", 15: "Forum", 16: "Media" };
 const EPOCH = 1420070400000n;
-const stamp = (id) => {
+const pad = (n) => String(n).padStart(2, "0");
+
+function date(id) {
   try {
-    return `<t:${Number(((BigInt(id) >> 22n) + EPOCH) / 1000n)}:f>`;
+    const d = new Date(Number((BigInt(id) >> 22n) + EPOCH));
+    return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   } catch {
     return null;
   }
-};
-
-function viewers(info, overwrites) {
-  const roles = [];
-  const users = [];
-  for (const o of overwrites) {
-    if (!(bits(o.allow) & VIEW)) continue;
-    if (o.type === 0) roles.push(o.id === info.guildId ? "@everyone" : `<@&${o.id}>`);
-    else users.push(`<@${o.id}>`);
-  }
-  return { roles, users };
 }
 
-function card(channelId, info) {
+async function userName(id) {
+  try {
+    const row = (await phoenix.stores.sql("SELECT CAST(v AS TEXT) AS v FROM users WHERE k = ?", id.padStart(20, "0")))[0];
+    const user = row && JSON.parse(row.v);
+    return user ? `@${user.global_name ?? user.username}` : `<${id}>`;
+  } catch {
+    return `<${id}>`;
+  }
+}
+
+async function lockScreen(channelId) {
+  const info = hidden.get(channelId);
+  if (!info) return;
   const guild = guilds.get(info.guildId);
-  const inherited = info.redacted && info.parent && categories.has(info.parent);
+  const role = (id) => (id === info.guildId ? "@everyone" : `@${guild?.names.get(id) ?? id}`);
+  const inherited = info.redacted && info.parent && hidden.has(info.parent) && categories.has(info.parent);
   const source = inherited ? categories.get(info.parent) : info.overwrites;
-  const { roles, users } = viewers(info, source);
+  const roles = [];
+  const people = [];
+  for (const o of source) {
+    if (!(bits(o.allow) & VIEW) || o.id === info.guildId) continue;
+    if (o.type === 0) roles.push(role(o.id));
+    else people.push(await userName(o.id));
+  }
   const admins = [...(guild?.roles ?? new Map())]
     .filter(([id, perms]) => id !== info.guildId && perms & ADMIN)
-    .map(([id]) => `<@&${id}>`);
-  const list = (items) => (items.length > 25 ? items.slice(0, 25).join(" ") + ` +${items.length - 25}` : items.join(" "));
-  const fields = [];
-  if (roles.length) fields.push({ name: inherited ? "Roles (from category)" : "Roles", value: list(roles), inline: false });
-  if (users.length) fields.push({ name: inherited ? "People (from category)" : "People", value: list(users), inline: false });
-  if (admins.length) fields.push({ name: "Admin roles", value: list(admins), inline: false });
-  if (!roles.length && !users.length) {
-    fields.push({ name: "Who can view", value: "Discord doesn't say who can see this channel.", inline: false });
-  }
-  if (info.topic) fields.push({ name: "Topic", value: info.topic.slice(0, 1000), inline: false });
-  fields.push({ name: "Type", value: TYPES[info.type] ?? String(info.type), inline: true });
-  const created = stamp(channelId);
-  if (created) fields.push({ name: "Created", value: created, inline: true });
-  const last = info.last && stamp(info.last);
-  if (last) fields.push({ name: "Last message", value: last, inline: true });
-  if (info.slowmode) fields.push({ name: "Slowmode", value: `${info.slowmode}s`, inline: true });
-  if (info.nsfw) fields.push({ name: "Age-restricted", value: "Yes", inline: true });
-  return {
-    title: "🔒 This channel is hidden",
-    description: "You don't have permission to read it, so its messages can't be loaded.",
-    color: 0x5865f2,
-    fields,
-  };
-}
-
-function lockScreen(channelId) {
-  const info = hidden.get(channelId);
-  if (!info || carded.has(channelId)) return;
-  carded.add(channelId);
-  try {
-    phoenix.messages.addLocal(channelId, "", {
-      author: "Show Hidden Channels",
-      guildId: info.guildId,
-      embeds: [card(channelId, info)],
-    });
-  } catch (err) {
-    phoenix.log.warn(`card: ${err}`);
-  }
-}
-
-if (phoenix.discord?.onRequest) {
-  phoenix.discord.onRequest({ method: "GET", pathPrefix: "/channels/", pathIncludes: "/messages" }, (req) => {
-    const id = /^\/channels\/(\d+)\/messages/.exec(req.path)?.[1];
-    if (id && hidden.has(id)) lockScreen(id);
+    .map(([id]) => role(id));
+  const viewers = [...roles, ...people];
+  const sections = [
+    {
+      type: "text",
+      title: "This channel is hidden",
+      text: info.redacted
+        ? "You can't view this channel. Discord doesn't send its messages or its real name."
+        : "You can't view this channel, so its messages can't be loaded.",
+    },
+  ];
+  if (info.topic) sections.push({ type: "text", title: "Topic", text: info.topic });
+  sections.push({
+    type: "text",
+    title: inherited ? "Who can view (from its category)" : "Who can view",
+    text: viewers.length ? viewers.join("\n") : "Discord doesn't say who can see this channel.",
   });
+  if (admins.length) sections.push({ type: "text", title: "Admin roles", text: admins.join("\n") });
+  const details = [`Type: ${TYPES[info.type] ?? info.type}`];
+  const created = date(channelId);
+  if (created) details.push(`Created: ${created}`);
+  const last = info.last && date(info.last);
+  if (last) details.push(`Last message: ${last}`);
+  if (info.slowmode) details.push(`Slowmode: ${info.slowmode}s`);
+  if (info.nsfw) details.push("Age-restricted");
+  sections.push({ type: "text", title: "Details", text: details.join("\n") });
+  phoenix.ui.openPage({ title: hidden.get(channelId).name ?? "🔒 hidden", sections });
+}
+
+let watching = false;
+phoenix.onUnload(() => {
+  watching = false;
+});
+
+async function watch() {
+  if (watching) return;
+  watching = true;
+  let last = null;
+  while (watching) {
+    await phoenix.sleep(600);
+    if (!settings.page) continue;
+    try {
+      const row = (await phoenix.stores.sql("SELECT CAST(v AS TEXT) AS v FROM meta WHERE k = 'selected'"))[0];
+      const channel = row && JSON.parse(row.v).channel_id;
+      if (channel === last) continue;
+      last = channel;
+      if (channel && hidden.has(channel)) await lockScreen(channel);
+    } catch (err) {
+      phoenix.log.warn(`watch: ${err}`);
+    }
+  }
 }
 
 function hook(name, before) {
@@ -260,6 +288,7 @@ hook("ready", (data) => {
 if (phoenix.gateway.ready) {
   phoenix.on(phoenix.gateway.ready, () => {
     fromCache().catch((err) => phoenix.log.warn(`cache: ${err}`));
+    watch();
   });
 }
 
@@ -280,7 +309,9 @@ hook("channelUpdate", channel);
 
 const role = (data) => {
   const info = guilds.get(data?.guild_id);
-  if (info && data.role) info.roles.set(data.role.id, bits(data.role.permissions));
+  if (!info || !data.role) return;
+  info.roles.set(data.role.id, bits(data.role.permissions));
+  if (data.role.name) info.names.set(data.role.id, data.role.name);
 };
 hook("guildRoleCreate", role);
 hook("guildRoleUpdate", role);
