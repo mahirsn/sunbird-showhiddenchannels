@@ -1,5 +1,5 @@
 // @description Shows channels you can't view in the channel list, marked with a lock
-// @version 1.1.0
+// @version 1.1.1
 // @author mahirsn
 // @permissions gateway
 // @restart true
@@ -145,6 +145,12 @@ async function fromCache() {
       count++;
     }
   }
+  const denied = channels.filter((row) => /"deny":"?[1-9]/.test(row.v)).length;
+  const sample = channels.find((row) => row.v.includes("overwrite"))?.v ?? channels[0]?.v ?? "{}";
+  const guildSample = rows[0]?.v ?? "{}";
+  phoenix.log.info(`debug channels=${channels.length} withDeny=${denied} channelKeys=${Object.keys(JSON.parse(sample)).join(",")}`);
+  phoenix.log.info(`debug overwrites=${JSON.stringify(JSON.parse(sample).permission_overwrites ?? JSON.parse(sample).overwrites ?? null)?.replace(/\d{6,}/g, "#")}`);
+  phoenix.log.info(`debug guildKeys=${Object.keys(JSON.parse(guildSample)).join(",")} memberSample=${members[0]?.v?.replace(/\d{6,}/g, "#").slice(0, 300)}`);
   const known = [...guilds.values()].filter((g) => g.member && g.roles.size).length;
   phoenix.log.info(`cache: ${rows.length} servers, ${known} with roles, ${count} channels updated`);
 }
@@ -157,6 +163,8 @@ hook("ready", (data) => {
     const merged = data.merged_members?.[index]?.find((m) => m.user_id === me);
     count += guild(g, merged);
   });
+  const g0 = data.guilds?.[0] ?? {};
+  phoenix.log.info(`debug readyGuildKeys=${Object.keys(g0).join(",")} mode=${g0.data_mode} partialKeys=${Object.keys(g0.partial_updates ?? {}).join(",")}`);
   phoenix.log.info(`ready: ${data.guilds?.length ?? 0} servers, ${count} channels revealed`);
 });
 
