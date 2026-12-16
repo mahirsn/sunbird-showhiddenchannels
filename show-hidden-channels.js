@@ -1,7 +1,7 @@
 // @description Shows channels you can't view in the channel list, marked with a lock
 // @version 1.3.0
 // @author mahirsn
-// @permissions gateway, discord, messages
+// @permissions gateway discord messages
 // @restart true
 
 const VIEW = 1n << 10n;
