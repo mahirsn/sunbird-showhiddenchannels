@@ -1,15 +1,12 @@
 // @description Shows channels you can't view in the channel list, marked with a lock
-// @version 1.0.0
+// @version 1.1.0
 // @author mahirsn
 // @permissions gateway
 // @restart true
 
 const VIEW = 1n << 10n;
 const ADMIN = 1n << 3n;
-const SEND = 1n << 11n;
-const REACT = 1n << 6n;
-const CONNECT = 1n << 20n;
-const SPEAK = 1n << 21n;
+const BLOCKED = (1n << 11n) | (1n << 6n) | (1n << 20n) | (1n << 21n);
 const THREADS = [10, 11, 12];
 const LOCK = "🔒 ";
 
@@ -39,21 +36,26 @@ const bits = (value) => {
   }
 };
 
+const snowflake = (key) => String(BigInt(key));
+
+const ours = (o) => o.type === 1 && o.id === me && bits(o.allow) === VIEW && bits(o.deny) === BLOCKED;
+
 function remember(id, { roles, owner, member }) {
   const guild = guilds.get(id) ?? { roles: new Map(), owner: null, member: null };
-  if (roles) guild.roles = new Map(roles.map((role) => [role.id, bits(role.permissions)]));
-  if (owner !== undefined) guild.owner = owner;
+  if (Array.isArray(roles)) for (const role of roles) guild.roles.set(role.id, bits(role.permissions));
+  if (owner) guild.owner = owner;
   if (member) guild.member = member.roles ?? [];
   guilds.set(id, guild);
   return guild;
 }
 
 function visible(guildId, guild, channel) {
-  if (!me || !guild.member || guild.owner === me) return true;
-  let perms = guild.roles.get(guildId) ?? 0n;
+  if (!me || !guild.member || !guild.roles.has(guildId)) return null;
+  if (guild.owner === me) return true;
+  let perms = guild.roles.get(guildId);
   for (const role of guild.member) perms |= guild.roles.get(role) ?? 0n;
   if (perms & ADMIN) return true;
-  const overwrites = channel.permission_overwrites ?? [];
+  const overwrites = (channel.permission_overwrites ?? []).filter((o) => !ours(o));
   const everyone = overwrites.find((o) => o.id === guildId);
   if (everyone) perms = (perms & ~bits(everyone.deny)) | bits(everyone.allow);
   let allow = 0n;
@@ -72,36 +74,79 @@ function visible(guildId, guild, channel) {
 
 function reveal(guildId, guild, channel) {
   if (!channel || THREADS.includes(channel.type)) return false;
-  if (channel.type === 4 && !settings.categories) return false;
-  if (visible(guildId, guild, channel)) return false;
-  const overwrites = (channel.permission_overwrites ?? []).filter((o) => !(o.type === 1 && o.id === me));
-  const own = (channel.permission_overwrites ?? []).find((o) => o.type === 1 && o.id === me);
-  overwrites.push({
-    id: me,
-    type: 1,
-    allow: String((bits(own?.allow) | VIEW) & ~(SEND | REACT | CONNECT | SPEAK)),
-    deny: String((bits(own?.deny) & ~VIEW) | SEND | REACT | CONNECT | SPEAK),
-  });
-  channel.permission_overwrites = overwrites;
-  if (settings.lock && channel.name && !channel.name.startsWith(LOCK)) channel.name = LOCK + channel.name;
+  const shown = visible(guildId, guild, channel);
+  if (shown === null) return false;
+  const marked = (channel.permission_overwrites ?? []).some(ours);
+  if (shown || (channel.type === 4 && !settings.categories)) {
+    if (!marked) return false;
+    channel.permission_overwrites = channel.permission_overwrites.filter((o) => !ours(o));
+    if (channel.name?.startsWith(LOCK)) channel.name = channel.name.slice(LOCK.length);
+    return true;
+  }
+  const lock = settings.lock && channel.name && !channel.name.startsWith(LOCK);
+  if (marked && !lock) return false;
+  if (!marked) {
+    channel.permission_overwrites = [
+      ...(channel.permission_overwrites ?? []).filter((o) => !(o.type === 1 && o.id === me)),
+      { id: me, type: 1, allow: String(VIEW), deny: String(BLOCKED) },
+    ];
+  }
+  if (lock) channel.name = LOCK + channel.name;
   return true;
 }
 
 function guild(data, member) {
   if (!data?.id || data.unavailable) return 0;
+  const partial = data.partial_updates;
   const info = remember(data.id, {
-    roles: data.roles,
-    owner: data.owner_id ?? data.properties?.owner_id ?? null,
+    roles: data.roles ?? partial?.roles,
+    owner: data.owner_id ?? data.properties?.owner_id,
     member: member ?? data.members?.find((m) => (m.user?.id ?? m.user_id) === me),
   });
   let count = 0;
-  for (const channel of data.channels ?? []) if (reveal(data.id, info, channel)) count++;
+  for (const channel of [...(data.channels ?? []), ...(partial?.channels ?? [])]) {
+    if (reveal(data.id, info, channel)) count++;
+  }
   return count;
 }
 
 function hook(name, before) {
   const sig = phoenix.gateway[name];
   if (sig) phoenix.hook(sig, { before });
+}
+
+async function fromCache() {
+  const sig = phoenix.gateway.channelUpdate;
+  if (!sig || !me) return;
+  const rows = await phoenix.stores.sql("SELECT k, CAST(v AS TEXT) AS v FROM guilds");
+  for (const row of rows) {
+    const id = snowflake(row.k);
+    const data = JSON.parse(row.v);
+    remember(id, { roles: data.roles ?? data.properties?.roles, owner: data.owner_id ?? data.properties?.owner_id });
+  }
+  const members = await phoenix.stores.sql(
+    "SELECT k, CAST(v AS TEXT) AS v FROM members WHERE substr(k, 22) = ?",
+    me.padStart(20, "0"),
+  );
+  for (const row of members) {
+    const id = snowflake(row.k.slice(0, 20));
+    if (guilds.has(id)) remember(id, { member: JSON.parse(row.v) });
+  }
+  const channels = await phoenix.stores.sql("SELECT k, CAST(v AS TEXT) AS v FROM channels");
+  let count = 0;
+  for (const row of channels) {
+    const id = snowflake(row.k.split(":")[0]);
+    const info = guilds.get(id);
+    if (!info || id === "0") continue;
+    const channel = JSON.parse(row.v);
+    channel.guild_id ??= id;
+    if (reveal(id, info, channel)) {
+      phoenix.enqueue(sig, channel);
+      count++;
+    }
+  }
+  const known = [...guilds.values()].filter((g) => g.member && g.roles.size).length;
+  phoenix.log.info(`cache: ${rows.length} servers, ${known} with roles, ${count} channels updated`);
 }
 
 hook("ready", (data) => {
@@ -112,8 +157,14 @@ hook("ready", (data) => {
     const merged = data.merged_members?.[index]?.find((m) => m.user_id === me);
     count += guild(g, merged);
   });
-  if (count) phoenix.log.info(`revealed ${count} hidden channels`);
+  phoenix.log.info(`ready: ${data.guilds?.length ?? 0} servers, ${count} channels revealed`);
 });
+
+if (phoenix.gateway.ready) {
+  phoenix.on(phoenix.gateway.ready, () => {
+    fromCache().catch((err) => phoenix.log.warn(`cache: ${err}`));
+  });
+}
 
 hook("guildCreate", (data) => {
   guild(data);
