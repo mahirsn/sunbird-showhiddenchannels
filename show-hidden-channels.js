@@ -1,5 +1,5 @@
 // @description Shows channels you can't view in the channel list, marked with a lock
-// @version 1.1.1
+// @version 1.2.0
 // @author mahirsn
 // @permissions gateway
 // @restart true
@@ -9,6 +9,8 @@ const ADMIN = 1n << 3n;
 const BLOCKED = (1n << 11n) | (1n << 6n) | (1n << 20n) | (1n << 21n);
 const THREADS = [10, 11, 12];
 const LOCK = "🔒 ";
+const OBFUSCATED = 1 << 17;
+const REDACTED = "___hidden___";
 
 const settings = phoenix.settings.define({
   lock: {
@@ -76,23 +78,26 @@ function reveal(guildId, guild, channel) {
   if (!channel || THREADS.includes(channel.type)) return false;
   const shown = visible(guildId, guild, channel);
   if (shown === null) return false;
-  const marked = (channel.permission_overwrites ?? []).some(ours);
+  const before = JSON.stringify(channel);
+  const overwrites = channel.permission_overwrites ?? [];
+  const marked = overwrites.some(ours);
   if (shown || (channel.type === 4 && !settings.categories)) {
     if (!marked) return false;
-    channel.permission_overwrites = channel.permission_overwrites.filter((o) => !ours(o));
+    channel.permission_overwrites = overwrites.filter((o) => !ours(o));
     if (channel.name?.startsWith(LOCK)) channel.name = channel.name.slice(LOCK.length);
     return true;
   }
-  const lock = settings.lock && channel.name && !channel.name.startsWith(LOCK);
-  if (marked && !lock) return false;
   if (!marked) {
     channel.permission_overwrites = [
-      ...(channel.permission_overwrites ?? []).filter((o) => !(o.type === 1 && o.id === me)),
+      ...overwrites.filter((o) => !(o.type === 1 && o.id === me)),
       { id: me, type: 1, allow: String(VIEW), deny: String(BLOCKED) },
     ];
   }
-  if (lock) channel.name = LOCK + channel.name;
-  return true;
+  if (channel.flags & OBFUSCATED) channel.flags &= ~OBFUSCATED;
+  const bare = channel.name?.startsWith(LOCK) ? channel.name.slice(LOCK.length) : channel.name;
+  const name = bare === REDACTED ? "hidden" : bare;
+  if (name) channel.name = settings.lock ? LOCK + name : name;
+  return JSON.stringify(channel) !== before;
 }
 
 function guild(data, member) {
@@ -145,12 +150,6 @@ async function fromCache() {
       count++;
     }
   }
-  const denied = channels.filter((row) => /"deny":"?[1-9]/.test(row.v)).length;
-  const sample = channels.find((row) => row.v.includes("overwrite"))?.v ?? channels[0]?.v ?? "{}";
-  const guildSample = rows[0]?.v ?? "{}";
-  phoenix.log.info(`debug channels=${channels.length} withDeny=${denied} channelKeys=${Object.keys(JSON.parse(sample)).join(",")}`);
-  phoenix.log.info(`debug overwrites=${JSON.stringify(JSON.parse(sample).permission_overwrites ?? JSON.parse(sample).overwrites ?? null)?.replace(/\d{6,}/g, "#")}`);
-  phoenix.log.info(`debug guildKeys=${Object.keys(JSON.parse(guildSample)).join(",")} memberSample=${members[0]?.v?.replace(/\d{6,}/g, "#").slice(0, 300)}`);
   const known = [...guilds.values()].filter((g) => g.member && g.roles.size).length;
   phoenix.log.info(`cache: ${rows.length} servers, ${known} with roles, ${count} channels updated`);
 }
@@ -163,8 +162,6 @@ hook("ready", (data) => {
     const merged = data.merged_members?.[index]?.find((m) => m.user_id === me);
     count += guild(g, merged);
   });
-  const g0 = data.guilds?.[0] ?? {};
-  phoenix.log.info(`debug readyGuildKeys=${Object.keys(g0).join(",")} mode=${g0.data_mode} partialKeys=${Object.keys(g0.partial_updates ?? {}).join(",")}`);
   phoenix.log.info(`ready: ${data.guilds?.length ?? 0} servers, ${count} channels revealed`);
 });
 
